@@ -23,8 +23,16 @@
 * **计数器只许前进**：同代号的新采样值若小于上次采样值，判定为倒退并拒绝。
 * **重复采样幂等**：同代号重复采样只刷新“本次代号已采到的最新值”，
   已折叠进 carry 的部分不会被加第二次。
-* **折叠与换新在同一临界区内完成**：carry += 旧值、清零、reset、
-  记录新代号是一个不可分割的序列，外界观察不到中间态。
+* **折叠与换新分离成两个可重试阶段**：最终采样一成功就先把旧值折叠进
+  carried，并记下 ``Rollover(phase="awaiting_confirmation")``；换新（reset）
+  的网络结果未知时停留在这一阶段。重试只做“确认”，**绝不重新采样/折叠**
+  旧实例，所以旧计数只计一次；待确认期间该 slot 不采样、不接单，另一 slot
+  照常接单与采样。
+* **换新请求本身幂等**：reset 带 compare-and-swap 的 ``expected_generation``，
+  实例若已经是“旧代号+1”就只回报成功、不再自增代号。因此同一次换新无论
+  反复还是并发重试，代号只 +1。
+* **折叠与换新在同一临界区内完成**（对锁而言）：carry += 旧值、清零、
+  记录目标代号是一段不可分割的同步序列，外界观察不到中间态。
 * **/metrics 快照不 await、不加锁阻塞**：在一次同步代码段内读取各 slot
   的 carry 与最近采样值求和，保证读到的是某个一致时刻的总数。
 """
@@ -53,6 +61,40 @@ from pydantic import BaseModel
 
 
 @dataclass
+class Rollover:
+    """一次换新的持久化意图。
+
+    关键点是：**最终采样成功、计数已折叠之后**，换新本身的网络结果可能
+    未知（reset 请求没送达 / 已生效但应答丢失）。此时不能丢掉“旧计数已经
+    折叠过”这一事实，否则重试会再次采样并重复累加；也不能在实例已经换新后
+    再 reset 一次，否则代号会多加。Rollover 记录跨重试保存这些信息。
+    """
+
+    old_generation: int
+    rollover_id: int = 1
+    # draining          ：已开始，尚未完成最终采样（重试可继续等待/采样）
+    # awaiting_confirmation：最终采样已折叠，但新实例代号尚未确认
+    phase: str = "draining"
+    final_value: Optional[int] = None
+    target_generation: Optional[int] = None
+
+    @property
+    def pending_confirmation(self) -> bool:
+        return self.phase == "awaiting_confirmation"
+
+    def snapshot(self) -> dict:
+        return {
+            "rollover_id": self.rollover_id,
+            "phase": self.phase,
+            "old_generation": self.old_generation,
+            "target_generation": self.target_generation,
+            "final_value": self.final_value,
+            "final_sampled": self.final_value is not None,
+            "pending_confirmation": self.pending_confirmation,
+        }
+
+
+@dataclass
 class Slot:
     slot_id: str
     name: str
@@ -68,6 +110,12 @@ class Slot:
     last_sample_ok: Optional[bool] = None
     last_sample_error: Optional[str] = None
     last_sample_at: Optional[float] = None
+    # 进行中的换新意图（None 表示没有进行中的换新）。
+    rollover: Optional[Rollover] = None
+    # 最近一次成功完成的换新结果；供“同一次换新的重复/并发重试”幂等返回。
+    last_rollover_result: Optional[dict] = None
+    # 自增的换新序号，便于日志/页面区分“同一次换新”。
+    rollover_seq: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def snapshot(self) -> dict:
@@ -85,6 +133,8 @@ class Slot:
             "last_sample_ok": self.last_sample_ok,
             "last_sample_error": self.last_sample_error,
             "last_sample_at": self.last_sample_at,
+            "rollover": self.rollover.snapshot() if self.rollover else None,
+            "last_rollover_result": self.last_rollover_result,
         }
 
     def contribution(self) -> int:
@@ -130,6 +180,13 @@ class SlowBody(BaseModel):
 
 class FailBody(BaseModel):
     enabled: bool = True
+
+
+class FailResetBody(BaseModel):
+    # 让下一次（以及之后直到关闭）的 reset 行为变成：
+    #   "error"  -> 实例不执行换新，直接返回 500（请求已送达、结果已知失败）
+    #   "lost"   -> 实例照常换新，但编排器收不到应答（模拟应答丢失，结果未知）
+    mode: str = "off"  # off | error | lost
 
 
 def fold_sample(slot: Slot, generation: int, value: int) -> None:
@@ -221,6 +278,9 @@ def create_app() -> FastAPI:
                 for slot in slots.values():
                     try:
                         async with slot.lock:
+                            # 待确认阶段旧计数已折叠，采样会重复计入，跳过。
+                            if _pending_confirmation(slot):
+                                continue
                             await _sample_locked(slot, reason="periodic")
                     except asyncio.CancelledError:
                         raise
@@ -249,8 +309,22 @@ def create_app() -> FastAPI:
             raise SampleRejected("无法从实例 /metrics 解析计数器")
         return int(m.group(1)), int(m.group(2))
 
+    def _pending_confirmation(slot: Slot) -> bool:
+        return slot.rollover is not None and slot.rollover.pending_confirmation
+
     async def _sample_locked(slot: Slot, reason: str = "manual") -> bool:
-        """执行一次采样并折叠。成功返回 True，失败记录原因并返回 False。"""
+        """执行一次采样并折叠。成功返回 True，失败记录原因并返回 False。
+
+        换新处于“待确认”阶段时禁止采样：旧实例的最终值**已经折叠进 carried**，
+        此时再去采旧实例（它可能还是旧代号、旧数值）会把同一个值重新写进
+        last_value，导致全站总数重复计算。此时只等重试确认换新。
+        """
+        if _pending_confirmation(slot):
+            slot.last_sample_ok = False
+            slot.last_sample_error = "换新待确认：旧计数已折叠，暂不采样以免重复"
+            log("sample_skipped_pending_confirmation", slot=slot.slot_id,
+                reason=reason)
+            return False
         try:
             generation, value = await _fetch_sample(slot)
             fold_sample(slot, generation, value)
@@ -372,58 +446,189 @@ def create_app() -> FastAPI:
         return slot.snapshot()
 
     # ---- 滚动替换状态机 --------------------------------------------------
-    async def _rollover_locked(slot: Slot, timeout: float) -> dict:
-        """调用方必须持有 slot.lock。返回阶段化结果。"""
-        # 1) 停接新请求（幂等：重试时保持 draining）
-        if slot.status == "serving":
-            await _post_control(slot, "drain")
+    #
+    # 状态/阶段：
+    #
+    #   serving ──replace──▶ draining ──最终采样成功(折叠)──▶ awaiting_confirmation
+    #                            │                                   │
+    #                    最终采样失败(未折叠)                   reset 结果未知
+    #                            │                                   │
+    #                       仍 draining，可重试 ─────────────────────┘
+    #                                                                │
+    #                                            reset 确认成功 ─────┴──▶ serving
+    #
+    # 要害：**折叠只发生在 draining→awaiting_confirmation 那一次**。
+    # 一旦进入 awaiting_confirmation，旧计数已经计入 carried，之后无论重试
+    # 多少次都只做“确认换新”，绝不重新采样旧实例，也就绝不会重复累加。
+    # 若实例其实已经换新（reset 生效但应答丢失），确认阶段通过 compare-and-swap
+    # 的 reset 拿到“已经生效”的回答，代号不会再 +1。
+
+    def _finished_result(slot: Slot, rollover: Rollover) -> dict:
+        return {
+            "phase": "complete",
+            "done": True,
+            "folded": rollover.final_value or 0,
+            "new_generation": slot.expected_generation,
+            "carried": slot.carried,
+            "rollover_id": rollover.rollover_id,
+        }
+
+    async def _begin_rollover(slot: Slot) -> Rollover:
+        """幂等地开始/复用一次换新意图（调用方持锁）。
+
+        * 已有进行中的意图（无论 draining 还是 awaiting_confirmation）直接复用，
+          这样“同一次换新”的重复/并发重试天然共享同一个 rollover_id；
+        * 否则新建意图并 drain 实例。
+        """
+        if slot.rollover is not None:
+            return slot.rollover
+        slot.rollover_seq += 1
+        rollover = Rollover(
+            old_generation=slot.expected_generation,
+            rollover_id=slot.rollover_seq,
+        )
+        slot.rollover = rollover
+        slot.last_rollover_result = None
+        if slot.status != "draining":
+            try:
+                await _post_control(slot, "drain")
+            except Exception:
+                # drain 没成功：撤销意图，避免实例仍在接单却被当成“已在排空”。
+                slot.rollover = None
+                raise
             slot.status = "draining"
-            log("drain", slot=slot.slot_id)
+            log("drain", slot=slot.slot_id, rollover_id=rollover.rollover_id)
+        return rollover
 
-        # 2) 等在途请求全部结束。等待期间本 slot 锁仍持有，
-        #    但锁是 per-slot 的，另一 slot 的接单/采样不受影响。
-        deadline = time.time() + timeout
-        while True:
-            st = await _instance_state(slot)
-            if st["in_flight"] == 0:
-                break
-            if time.time() >= deadline:
-                log("drain_wait_timeout", slot=slot.slot_id,
-                    in_flight=st["in_flight"])
-                return {"phase": "waiting_in_flight", "done": False,
-                        "in_flight": st["in_flight"],
-                        "detail": "在途请求尚未结束，可稍后重试本接口"}
-            await asyncio.sleep(poll_interval)
+    async def _confirm_new_generation(slot: Slot, rollover: Rollover) -> dict:
+        """折叠之后的换新确认阶段（调用方持锁）。
 
-        # 3) 最终采样。失败则原样保留 draining 的旧实例，等待重试。
-        ok = await _sample_locked(slot, reason="final")
-        if not ok:
-            log("final_sample_failed_keep_old", slot=slot.slot_id,
-                error=slot.last_sample_error)
-            return {"phase": "final_sample_failed", "done": False,
-                    "detail": slot.last_sample_error}
+        只做：让实例 reset 到 target_generation（幂等 CAS）→ 更新本地代号。
+        无论被重试多少次，都不会再次采样/折叠旧实例。
+        """
+        target = rollover.old_generation + 1
+        try:
+            reset = await _post_control(
+                slot, "reset", {"expected_generation": rollover.old_generation}
+            )
+        except httpx.HTTPError as exc:
+            # 换新结果待确认：把折叠事实留在 slot.rollover 上，等下一次重试。
+            # 判定“结果未知”还是“已知失败”，仅用于页面提示；两者都**不再**
+            # 重新采样/折叠旧实例，重试只做 CAS 确认。
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            # 5xx（非 504）说明换新请求已送达但明确失败；超时/连接错误/504
+            # 表示结果未知（可能未送达，也可能已生效但应答丢失）。
+            outcome = "failed" if status and status != 504 else "unknown"
+            slot.last_sample_error = f"换新待确认: {exc!r}"
+            log("rollover_awaiting_confirmation", slot=slot.slot_id,
+                rollover_id=rollover.rollover_id, target_generation=target,
+                outcome=outcome, error=repr(exc))
+            return {
+                "phase": "awaiting_confirmation",
+                "done": False,
+                "outcome": outcome,
+                "rollover_id": rollover.rollover_id,
+                "target_generation": target,
+                "folded": rollover.final_value or 0,
+                "carried": slot.carried,
+                "detail": "换新请求结果未知（可能未送达，也可能已生效但应答丢失）；"
+                          "计数已折叠且不会重复，可重试确认"
+                          if outcome == "unknown" else
+                          "换新请求明确失败；计数已折叠且不会重复，可重试换新",
+            }
 
-        # 4) 临界区内折叠 + 换新：外界永远观察不到“丢了一截”的中间态。
-        folded = slot.last_value
-        slot.carried += folded
+        reported = int(reset.get("generation", target))
+        already = bool(reset.get("already_applied"))
+        # 以实例回报的代号为准；CAS reset 保证它只会是 old 或 old+1。
+        slot.expected_generation = reported
         slot.last_value = 0
         slot.last_generation = None
-        reset = await _post_control(slot, "reset")
-        slot.expected_generation = reset["generation"]
         slot.status = "serving"
-        log("rollover_complete", slot=slot.slot_id, folded=folded,
-            new_generation=slot.expected_generation, carried=slot.carried)
-        return {"phase": "complete", "done": True, "folded": folded,
-                "new_generation": slot.expected_generation,
-                "carried": slot.carried}
+        slot.last_sample_ok = True
+        slot.last_sample_error = None
+        slot.rollover = None
+        result = _finished_result(slot, rollover)
+        slot.last_rollover_result = result
+        log("rollover_complete", slot=slot.slot_id,
+            rollover_id=rollover.rollover_id, folded=rollover.final_value or 0,
+            new_generation=slot.expected_generation, carried=slot.carried,
+            already_applied=already)
+        return result
+
+    async def _rollover_locked(slot: Slot, timeout: float,
+                               force_new: bool = False) -> dict:
+        """调用方必须持有 slot.lock。返回阶段化结果；可安全地反复调用。
+
+        ``force_new=True``（/replace）：没有进行中的换新时开一次新的；
+        否则复用进行中的那次（并发的重复点击不会另起一次换新）。
+
+        ``force_new=False``（/retry）：始终续做/幂等返回，**绝不**新开换新。
+        因此同一次换新无论反复还是并发重试，实例代号只会 +1。
+        """
+        # 0) 没有进行中的换新：
+        #    - retry：若上一次换新已完成，幂等返回上次结果；从未开始过换新
+        #      则**不**新开一次（retry 只续做已有换新，避免误触发换新）；
+        #    - replace：开一次新换新（清掉旧结果）。
+        if slot.rollover is None:
+            if not force_new:
+                if slot.last_rollover_result is not None:
+                    return slot.last_rollover_result
+                return {"phase": "nothing_to_retry", "done": False,
+                        "detail": "没有进行中的换新：retry 只续做已有换新；"
+                                  "如需开始换新请调用 replace"}
+            slot.last_rollover_result = None
+
+        rollover = await _begin_rollover(slot)
+
+        # A) 折叠阶段只在 draining 且尚未折叠时执行一次。
+        if rollover.phase == "draining":
+            # 1) 停接新请求（_begin_rollover 已处理，幂等）。
+            # 2) 等在途请求全部结束。
+            deadline = time.time() + timeout
+            while True:
+                st = await _instance_state(slot)
+                if st["in_flight"] == 0:
+                    break
+                if time.time() >= deadline:
+                    log("drain_wait_timeout", slot=slot.slot_id,
+                        in_flight=st["in_flight"])
+                    return {"phase": "waiting_in_flight", "done": False,
+                            "in_flight": st["in_flight"],
+                            "detail": "在途请求尚未结束，可稍后重试本接口"}
+                await asyncio.sleep(poll_interval)
+
+            # 3) 最终采样。失败则原样保留 draining 的旧实例，等待重试。
+            ok = await _sample_locked(slot, reason="final")
+            if not ok:
+                log("final_sample_failed_keep_old", slot=slot.slot_id,
+                    error=slot.last_sample_error)
+                return {"phase": "final_sample_failed", "done": False,
+                        "detail": slot.last_sample_error}
+
+            # 4) 折叠 + 记录待确认意图：这是一段同步临界区，外界观察不到
+            #    “已折叠但代号还是旧的”之外的中间态。折叠只此一次。
+            rollover.final_value = slot.last_value
+            slot.carried += slot.last_value
+            slot.last_value = 0
+            slot.last_generation = None
+            rollover.phase = "awaiting_confirmation"
+            rollover.target_generation = rollover.old_generation + 1
+            log("final_sample_folded", slot=slot.slot_id,
+                rollover_id=rollover.rollover_id, folded=rollover.final_value,
+                target_generation=rollover.target_generation,
+                carried=slot.carried)
+
+        # B) 确认阶段：折叠已发生，只负责把实例换新并确认代号（可反复重试）。
+        return await _confirm_new_generation(slot, rollover)
 
     @app.post("/api/slots/{slot_id}/replace")
     async def replace(slot_id: str, body: ReplaceBody):
         slot = get_slot(slot_id)
         async with slot.lock:
-            result = await _rollover_locked(slot, body.wait_timeout)
-        if not result["done"]:
-            # 202：流程未完成，旧实例保留，前端可用 retry 继续。
+            result = await _rollover_locked(
+                slot, body.wait_timeout, force_new=True)
+        if not result.get("done"):
+            # 202：流程未完成，可继续用 retry；待确认阶段旧计数已折叠不会重复。
             return PlainTextResponse(
                 status_code=202,
                 content=json.dumps(result, ensure_ascii=False),
@@ -433,10 +638,22 @@ def create_app() -> FastAPI:
 
     @app.post("/api/slots/{slot_id}/retry")
     async def retry_replace(slot_id: str, body: ReplaceBody):
-        """最终采样失败后的重试入口：实例仍在 draining，从等待/采样继续。"""
+        """换新重试入口，幂等：
+
+        * 最终采样失败（尚未折叠）-> 续做等待 + 最终采样；
+        * 换新结果待确认（已折叠）-> 只做确认，不重新采样、不重复折叠；
+        * 换新已完成 -> 直接返回上次结果，不另起一次换新（代号不会再 +1）。
+        """
         slot = get_slot(slot_id)
         async with slot.lock:
-            result = await _rollover_locked(slot, body.wait_timeout)
+            result = await _rollover_locked(
+                slot, body.wait_timeout, force_new=False)
+        if not result.get("done"):
+            return PlainTextResponse(
+                status_code=202,
+                content=json.dumps(result, ensure_ascii=False),
+                media_type="application/json",
+            )
         return result
 
     # ---- 单步控制（演练用） ----------------------------------------------
@@ -453,8 +670,17 @@ def create_app() -> FastAPI:
     async def resume(slot_id: str):
         slot = get_slot(slot_id)
         async with slot.lock:
+            if _pending_confirmation(slot):
+                # 待确认时旧计数已折叠；若这里把实例恢复接单，新请求会记到
+                # 旧代号计数器上，而该计数器不会再被采样，造成漏计。
+                raise HTTPException(
+                    status_code=409,
+                    detail="换新待确认：计数已折叠，请先重试确认换新再恢复接单",
+                )
             await _post_control(slot, "resume")
             slot.status = "serving"
+            # 手工恢复接单即放弃这次未折叠的换新意图，避免之后 retry 误折叠。
+            slot.rollover = None
             log("resume", slot=slot.slot_id)
         return slot.snapshot()
 
@@ -475,6 +701,17 @@ def create_app() -> FastAPI:
                 slot, "fail-sample", {"enabled": body.enabled}
             )
         log("fail_sample_injected", slot=slot.slot_id, enabled=body.enabled)
+        return result
+
+    @app.post("/api/slots/{slot_id}/fail-reset")
+    async def fail_reset(slot_id: str, body: FailResetBody):
+        """演练换新故障：error=请求失败（未换新）；lost=已换新但应答丢失。"""
+        slot = get_slot(slot_id)
+        async with slot.lock:
+            result = await _post_control(
+                slot, "fail-reset", {"mode": body.mode}
+            )
+        log("fail_reset_injected", slot=slot.slot_id, mode=body.mode)
         return result
 
     # ---- 迟到采样演练：拿一个“旧代号”的响应尝试折叠，应被拒绝 -------------

@@ -266,3 +266,141 @@ def test_metrics_text_is_prometheus_compatible(cluster):
             continue
         parts = line.split()
         assert parts[-1].lstrip("-").isdigit(), line
+
+
+def _slot(state, sid):
+    return next(s for s in state["slots"] if s["slot"] == sid)
+
+
+def test_lost_reset_response_rolls_back_without_double_count_or_generation_drift(cluster):
+    """换新应答丢失：待确认期间不重复折叠；重试后 code+1 且旧值只计一次。"""
+    coord = cluster["coord_url"]
+    cpost(f"{coord}/api/requests", {"count": 10})  # a/b 各 5
+    for sid in ("a", "b"):
+        cpost(f"{coord}/api/slots/{sid}/sample")
+    assert site_total(coord) == 10
+
+    # 让 reset 生效但应答丢失（结果未知）
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "lost"})
+    r = cpost(f"{coord}/api/slots/a/replace", {"wait_timeout": 10})
+    assert r.status_code == 202
+    body = r.json()
+    assert body["done"] is False
+    assert body["phase"] == "awaiting_confirmation"
+    assert body["outcome"] == "unknown"
+    assert body["folded"] == 5
+    # 实例实际上已经换新（代号 2），只是编排器没收到应答
+    assert cget(f"{cluster['a'].url}/state").json()["generation"] == 2
+
+    state = cget(f"{coord}/api/state").json()
+    slot_a = _slot(state, "a")
+    assert slot_a["status"] == "draining"
+    assert slot_a["expected_generation"] == 1  # 尚未确认
+    assert slot_a["carried"] == 5
+    assert slot_a["rollover"]["phase"] == "awaiting_confirmation"
+    # 旧值已折叠一次；总数不重复也不倒退
+    assert site_total(coord) == 10
+
+    # 待确认期间：a 不接单，b 照常接单与手动采样
+    r = cpost(f"{coord}/api/requests", {"count": 6, "mode": "round_robin"})
+    assert r.json()["accepted"] == 6
+    cpost(f"{coord}/api/slots/b/sample")
+    assert site_total(coord) == 16
+    # 待确认期间对 a 的手动采样被拒绝，且不会把旧值重新写回
+    r = cpost(f"{coord}/api/slots/a/sample")
+    assert r.status_code == 502
+    assert site_total(coord) == 16
+
+    # 关闭故障后重试：只确认换新，代号不再 +1（实例已是 2，CAS 幂等）
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "off"})
+    r = cpost(f"{coord}/api/slots/a/retry", {"wait_timeout": 10})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["done"] is True
+    assert body["new_generation"] == 2
+    assert body["folded"] == 5
+    state = cget(f"{coord}/api/state").json()
+    slot_a = _slot(state, "a")
+    assert slot_a["status"] == "serving"
+    assert slot_a["expected_generation"] == 2
+    assert slot_a["carried"] == 5
+    assert slot_a["rollover"] is None
+    assert cget(f"{cluster['a'].url}/state").json()["generation"] == 2
+    assert site_total(coord) == 16
+
+    # 再重试同一轮换新：幂等返回，不新增代号、不重复折叠
+    r = cpost(f"{coord}/api/slots/a/retry", {"wait_timeout": 10})
+    assert r.status_code == 200 and r.json()["new_generation"] == 2
+    assert cget(f"{cluster['a'].url}/state").json()["generation"] == 2
+    assert site_total(coord) == 16
+
+    # 新实例的完成数在原累计值上继续叠加
+    cpost(f"{coord}/api/requests", {"count": 4})  # a/b 各 2
+    cpost(f"{coord}/api/slots/a/sample")
+    cpost(f"{coord}/api/slots/b/sample")
+    assert site_total(coord) == 20
+
+
+def test_reset_error_before_generation_change_is_retriable_without_double_fold(cluster):
+    """换新请求明确失败（实例未换）：待确认但代号不变，重试只换新一次。"""
+    coord = cluster["coord_url"]
+    cpost(f"{coord}/api/requests", {"count": 8})  # a/b 各 4
+    for sid in ("a", "b"):
+        cpost(f"{coord}/api/slots/{sid}/sample")
+    assert site_total(coord) == 8
+
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "error"})
+    r = cpost(f"{coord}/api/slots/a/replace", {"wait_timeout": 10})
+    assert r.status_code == 202
+    body = r.json()
+    assert body["phase"] == "awaiting_confirmation"
+    assert body["outcome"] == "failed"
+    assert body["folded"] == 4
+    # 请求明确失败：实例仍是旧代号，计数保留
+    inst = cget(f"{cluster['a'].url}/state").json()
+    assert inst["generation"] == 1
+    assert inst["completed_requests"] == 4
+    assert site_total(coord) == 8
+
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "off"})
+    r = cpost(f"{coord}/api/slots/a/retry", {"wait_timeout": 10})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["new_generation"] == 2
+    assert body["folded"] == 4
+    assert cget(f"{cluster['a'].url}/state").json()["generation"] == 2
+    # 旧计数只折叠一次：8，不因重试变成 12
+    assert site_total(coord) == 8
+
+
+def test_concurrent_retries_of_same_rollover_increment_generation_once(cluster):
+    """同一次换新即使反复/并发重试，实例代号也只增加 1。"""
+    coord = cluster["coord_url"]
+    cpost(f"{coord}/api/requests", {"count": 6})
+    for sid in ("a", "b"):
+        cpost(f"{coord}/api/slots/{sid}/sample")
+    base = site_total(coord)
+
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "lost"})
+    r = cpost(f"{coord}/api/slots/a/replace", {"wait_timeout": 10})
+    assert r.status_code == 202
+    cpost(f"{coord}/api/slots/a/fail-reset", {"mode": "off"})
+
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(
+            cpost(f"{coord}/api/slots/a/retry", {"wait_timeout": 10})))
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert all(r.status_code == 200 for r in results)
+    # 所有重试都是同一轮换新：代号 2，折叠值一致
+    assert {r.json()["new_generation"] for r in results} == {2}
+    assert {r.json()["folded"] for r in results} == {3}  # 轮询 6 -> a 拿 3
+    assert cget(f"{cluster['a'].url}/state").json()["generation"] == 2
+    # 旧计数只计一次
+    assert site_total(coord) == base
+

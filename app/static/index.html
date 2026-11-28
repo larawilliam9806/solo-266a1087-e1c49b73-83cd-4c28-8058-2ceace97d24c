@@ -29,6 +29,11 @@
            border:1px solid var(--line); }
   .badge.serving { color:var(--ok); border-color:var(--ok); }
   .badge.draining { color:var(--warn); border-color:var(--warn); }
+  .badge.pending { color:#ffd166; border-color:#ffd166;
+                   background:rgba(255,209,102,.08); }
+  .pending-box { border:1px dashed #ffd166; border-radius:8px;
+                 padding:8px 10px; margin-bottom:10px;
+                 color:#ffd166; font-size:12px; }
   .kv { display:grid; grid-template-columns:1fr auto; gap:4px 12px;
         font-variant-numeric:tabular-nums; margin-bottom:12px; }
   .kv .k { color:var(--muted); }
@@ -68,7 +73,7 @@
     <div class="num" id="siteTotal">–</div>
   </div>
   <label class="chk"><input type="checkbox" id="auto" checked /> 自动刷新（2s）</label>
-  <span class="muted">流程：drain 停接新请求 → 等在途归零 → 最终采样 → 折叠计数 → 零计数新实例上线；最终采样失败则保留旧实例重试。</span>
+  <span class="muted">流程：drain 停接新请求 → 等在途归零 → 最终采样 → 折叠计数 → 零计数新实例上线；最终采样失败则保留旧实例重试。换新请求失败或应答丢失时进入“待确认”（计数已折叠、不会重复），可重试确认。</span>
 </header>
 
 <main>
@@ -139,15 +144,29 @@ function renderSlots(state) {
     const el = document.createElement("div");
     el.className = "card";
     el.style.marginBottom = "12px";
+    const pending = !!(s.rollover && s.rollover.pending_confirmation);
+    const statusCls = pending ? "pending" : s.status;
+    const statusTxt = pending ? "待确认（计数已折叠）"
+      : s.status === "draining" ? "draining（停接新请求）" : "serving（接单中）";
     const sampleCls = s.last_sample_ok === true ? "status-ok"
       : s.last_sample_ok === false ? "status-fail" : "";
     const sampleTxt = s.last_sample_ok === null ? "尚未采样"
       : s.last_sample_ok ? `成功 @${fmtTime(s.last_sample_at)}`
       : `失败 @${fmtTime(s.last_sample_at)}：${s.last_sample_error ?? ""}`;
+    const pendingBanner = pending ? (() => {
+      const ro = s.rollover;
+      return `<div class="pending-box">
+        ⏳ 换新结果待确认：本次换新（#${ro.rollover_id}）的最终采样已折叠
+        ${ro.final_value ?? 0}，目标代号 ${ro.target_generation ?? "?"}。
+        结果未知（请求可能未送达，也可能已生效但应答丢失）。
+        <br/>计数已折叠且<b>不会重复</b>；本槽位暂不采样、不接新请求，
+        另一台照常接单采样。请点“重试确认换新”。</div>`;
+    })() : "";
     el.innerHTML = `
       <h2>${s.name}
-        <span class="badge ${s.status}">${s.status === "draining" ? "draining（停接新请求）" : "serving（接单中）"}</span>
+        <span class="badge ${statusCls}">${statusTxt}</span>
       </h2>
+      ${pendingBanner}
       <div class="kv">
         <span class="k">实例代号 generation</span><span>${s.expected_generation}</span>
         <span class="k">已折叠历史计数 carried</span><span>${s.carried}</span>
@@ -160,10 +179,10 @@ function renderSlots(state) {
         <b>单步演练：</b>
       </div>
       <div class="row">
-        <button data-act="sample">立即采样</button>
+        <button data-act="sample" ${pending ? "disabled" : ""}>立即采样</button>
         <button data-act="drain" ${s.status === "draining" ? "disabled" : ""}>drain（停接新请求）</button>
         <button data-act="resume" ${s.status === "serving" ? "disabled" : ""}>resume（恢复接单）</button>
-        <button data-act="retry" ${s.status === "serving" ? "disabled" : ""}>重试替换流程</button>
+        <button data-act="retry" ${s.status === "serving" || !s.rollover ? "disabled" : (pending ? "class=\"primary\"" : "")}>${pending ? "重试确认换新" : "重试替换流程"}</button>
       </div>
       <div class="steps" style="margin-top:12px"><b>故障注入：</b></div>
       <div class="row">
@@ -173,6 +192,18 @@ function renderSlots(state) {
         <button data-act="fail">模拟采样失败（开）</button>
         <button data-act="unfail">取消采样失败</button>
         <button class="danger" data-act="stale">注入迟到采样（应被拒绝）</button>
+      </div>
+      <div class="row">
+        <label>换新故障
+          <select id="reset-mode-${s.slot}" style="background:#0d1224;color:var(--fg);
+            border:1px solid var(--line);border-radius:8px;padding:7px 9px;">
+            <option value="lost">应答丢失（已换新、结果未知）</option>
+            <option value="error">换新失败（请求失败、结果已知失败）</option>
+            <option value="off">关闭</option>
+          </select>
+        </label>
+        <button data-act="fail-reset">应用换新故障注入</button>
+        <button data-act="unfail-reset">关闭换新故障</button>
       </div>
       <div class="row">
         <button class="primary" data-act="replace" style="margin-top:6px">
@@ -194,11 +225,21 @@ async function act(slot, actName) {
       case "sample": data = await post(`${base}/sample`); break;
       case "drain": data = await post(`${base}/drain`); break;
       case "resume": data = await post(`${base}/resume`); break;
-      case "retry": data = await post(`${base}/retry`); break;
+      case "retry":
+        toast("重试换新：若计数已折叠，只确认换新、不会重复计数…");
+        data = await post(`${base}/retry`, { wait_timeout: 30 });
+        if (data.done === false && data.phase === "awaiting_confirmation")
+          toast(`换新待确认（${data.outcome ?? "unknown"}）：${data.detail}\n旧计数已折叠 ${data.folded}，可再次重试`, false);
+        else if (data.done === false)
+          toast(`重试未完成（${data.phase}）：${data.detail ?? ""}`, false);
+        else toast(`换新已确认：新实例代号 ${data.new_generation}（本次折叠 ${data.folded}，代号只 +1）`);
+        break;
       case "replace":
         toast("替换中（等待在途请求结束，最多 30s）…");
         data = await post(`${base}/replace`, { wait_timeout: 30 });
-        if (data.done === false)
+        if (data.done === false && data.phase === "awaiting_confirmation")
+          toast(`换新待确认（${data.outcome ?? "unknown"}）：${data.detail}\n旧计数已折叠 ${data.folded}，可重试确认`, false);
+        else if (data.done === false)
           toast(`替换未完成（${data.phase}）：${data.detail ?? ""}\n旧实例保留，可点“重试替换流程”`, false);
         else toast(`替换完成：折叠旧实例计数 ${data.folded}，新实例代号 ${data.new_generation} 从 0 计数`);
         break;
@@ -207,6 +248,19 @@ async function act(slot, actName) {
           { delay: Number($(`slow-${slot}`).value) || 0 }); break;
       case "fail": data = await post(`${base}/fail-sample`, { enabled: true }); break;
       case "unfail": data = await post(`${base}/fail-sample`, { enabled: false }); break;
+      case "fail-reset":
+        data = await post(`${base}/fail-reset`,
+          { mode: $(`reset-mode-${slot}`).value });
+        toast(data.fail_reset === "lost"
+          ? "已注入：下一次换新会生效但应答丢失（结果未知）"
+          : data.fail_reset === "error"
+          ? "已注入：下一次换新会失败（实例不换新）"
+          : "换新故障注入已关闭");
+        break;
+      case "unfail-reset":
+        data = await post(`${base}/fail-reset`, { mode: "off" });
+        toast("换新故障注入已关闭");
+        break;
       case "stale":
         data = await post(`${base}/debug/stale-sample`);
         toast(`迟到采样已被拒绝（防护生效）：${data.reason}`);

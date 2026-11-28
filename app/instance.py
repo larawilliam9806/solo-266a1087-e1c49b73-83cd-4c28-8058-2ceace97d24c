@@ -16,7 +16,10 @@ coordinator 负责**，实例不做全局聚合。
 慢响应 / 采样失败通过控制接口注入，用于演练：
 
 * ``POST /control/slow``：让接下来的 work 请求先 sleep 再完成；
-* ``POST /control/fail-sample``：让接下来的 ``GET /metrics`` 返回 500。
+* ``POST /control/fail-sample``：让接下来的 ``GET /metrics`` 返回 500；
+* ``POST /control/fail-reset``：模拟换新失败/结果未知——
+  ``error`` 直接 500（请求送达、结果已知失败），
+  ``lost`` 照常换新但让编排器收不到应答（结果未知）。
 """
 
 from __future__ import annotations
@@ -37,6 +40,18 @@ class SlowBody(BaseModel):
 
 class FailSampleBody(BaseModel):
     enabled: bool = True
+
+
+class FailResetBody(BaseModel):
+    mode: str = "off"  # off | error | lost
+
+
+class ResetBody(BaseModel):
+    # 可选：把 reset 变成一次 compare-and-swap。
+    # 只有当实例当前代号等于 expected_generation 时才真正换新；
+    # 若实例已经是 expected_generation + 1（上一次 reset 已生效，只是
+    # 应答丢失/重试），则直接返回成功且**不再**增加代号。
+    expected_generation: Optional[int] = None
 
 
 def create_app(instance_name: Optional[str] = None) -> FastAPI:
@@ -60,6 +75,7 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
         "draining": False,
         "slow_delay": 0.0,
         "fail_sampling": False,
+        "fail_reset": "off",  # off | error | lost
         "started_at": time.time(),
     }
     req_seq = itertools.count(1)
@@ -134,21 +150,49 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
         return {"ok": True, "draining": False}
 
     @app.post("/control/reset")
-    async def reset():
+    async def reset(body: Optional[ResetBody] = None):
         """模拟“换上一台全新实例”：计数从 0 开始，代号 +1。
 
         编排器只会在最终采样成功、把旧计数纳入全站总数之后调用本接口。
+
+        幂等语义（``expected_generation`` 可选，用于重试）：
+        * 当前代号 == expected_generation     -> 正常换新，代号 +1；
+        * 当前代号 == expected_generation + 1 -> 上一次 reset 已生效（只是
+          coordinator 没收到应答），直接返回成功，**不再**增加代号；
+        * 其他代号 -> 409，说明状态与编排器认知不一致，拒绝误操作。
         """
         if state["in_flight"] != 0:
             # 双保险：编排器侧已保证不会在有在途请求时换实例。
             raise HTTPException(status_code=409, detail="in-flight requests remain")
+        if body is not None and body.expected_generation is not None:
+            current = state["generation"]
+            if current == body.expected_generation + 1:
+                return {"ok": True, "generation": current,
+                        "already_applied": True, "reset_applied": False}
+            if current != body.expected_generation:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"generation 不匹配：实例={current}，"
+                           f"期望={body.expected_generation}",
+                )
+        # 故障注入：换新失败（结果已知失败）或应答丢失（结果未知）。
+        # 一次性生效：触发后自动关闭，重试确认时不再反复失败。
+        mode = state["fail_reset"]
+        state["fail_reset"] = "off"
+        if mode == "error":
+            raise HTTPException(status_code=500, detail="injected reset failure")
         state["generation"] += 1
         state["completed_requests"] = 0
         state["draining"] = False
         state["slow_delay"] = 0.0
         state["fail_sampling"] = False
         state["started_at"] = time.time()
-        return {"ok": True, "generation": state["generation"]}
+        if mode == "lost":
+            # 实例已经换新，但模拟应答在网络上丢失：编排器只能看到超时。
+            raise HTTPException(status_code=504,
+                                detail="injected lost reset response")
+        return {"ok": True, "generation": state["generation"],
+                "already_applied": False, "reset_applied": True}
 
     @app.post("/control/slow")
     async def set_slow(body: SlowBody):
@@ -159,6 +203,13 @@ def create_app(instance_name: Optional[str] = None) -> FastAPI:
     async def set_fail_sample(body: FailSampleBody):
         state["fail_sampling"] = bool(body.enabled)
         return {"ok": True, "fail_sampling": state["fail_sampling"]}
+
+    @app.post("/control/fail-reset")
+    async def set_fail_reset(body: FailResetBody):
+        """故障注入：error=换新请求失败（未生效）；lost=换新生效但应答丢失。"""
+        mode = body.mode if body.mode in ("off", "error", "lost") else "off"
+        state["fail_reset"] = mode
+        return {"ok": True, "fail_reset": mode}
 
     @app.get("/health")
     async def health():
