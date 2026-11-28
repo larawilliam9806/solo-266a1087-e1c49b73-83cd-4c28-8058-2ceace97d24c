@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  # 只抓编排器；编排器负责把两台实例的计数去重折叠成全站累计值。
+  - job_name: rollover-demo
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["coordinator:8000"]

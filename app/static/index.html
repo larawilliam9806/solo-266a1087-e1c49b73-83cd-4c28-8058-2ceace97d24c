@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>滚动替换计数正确性演练</title>
+<style>
+  :root { --bg:#0f1320; --card:#181d2e; --line:#2a3250; --fg:#e6e9f5;
+          --muted:#8b93b0; --ok:#3ddc97; --warn:#ffb454; --err:#ff6b6b;
+          --accent:#6aa7ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC",
+         "Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:18px 24px; border-bottom:1px solid var(--line);
+           display:flex; align-items:baseline; gap:18px; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  .total-box { background:var(--card); border:1px solid var(--line);
+               border-radius:10px; padding:10px 18px; }
+  .total-box .num { font-size:26px; font-weight:700; color:var(--ok);
+                    font-variant-numeric:tabular-nums; }
+  .muted { color:var(--muted); font-size:12px; }
+  main { padding:20px 24px; display:grid;
+         grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line);
+          border-radius:12px; padding:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; display:flex;
+             justify-content:space-between; align-items:center; }
+  .badge { font-size:12px; padding:2px 10px; border-radius:999px;
+           border:1px solid var(--line); }
+  .badge.serving { color:var(--ok); border-color:var(--ok); }
+  .badge.draining { color:var(--warn); border-color:var(--warn); }
+  .kv { display:grid; grid-template-columns:1fr auto; gap:4px 12px;
+        font-variant-numeric:tabular-nums; margin-bottom:12px; }
+  .kv .k { color:var(--muted); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  button { background:#222a44; color:var(--fg); border:1px solid var(--line);
+           border-radius:8px; padding:7px 12px; cursor:pointer; font-size:13px; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent);
+                   color:#08111f; font-weight:600; }
+  button.danger { border-color:var(--err); color:var(--err); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  input { width:90px; background:#0d1224; color:var(--fg);
+          border:1px solid var(--line); border-radius:8px; padding:7px 9px; }
+  .status-ok { color:var(--ok); } .status-fail { color:var(--err); }
+  .log { max-height:340px; overflow:auto; font-family:ui-monospace,Menlo,
+         Consolas,monospace; font-size:12px; }
+  .log .ev { padding:3px 0; border-bottom:1px dashed #232a45;
+             display:flex; gap:10px; }
+  .log .t { color:var(--muted); white-space:nowrap; }
+  .log .ev.fail .e { color:var(--err); }
+  .log .ev.warn .e { color:var(--warn); }
+  .log .ev.ok .e { color:var(--ok); }
+  .toast { position:fixed; right:20px; bottom:20px; max-width:420px;
+           background:#232a45; border:1px solid var(--line); border-radius:10px;
+           padding:10px 14px; display:none; white-space:pre-wrap; z-index:9; }
+  .toast.err { border-color:var(--err); } .toast.ok { border-color:var(--ok); }
+  label.chk { display:flex; align-items:center; gap:6px; color:var(--muted); }
+  .steps { font-size:12px; color:var(--muted); margin:8px 0 4px; }
+  .steps b { color:var(--fg); font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>滚动替换 · 全站累计计数演练</h1>
+  <div class="total-box">
+    <div class="muted">site_completed_requests_total（Prometheus）</div>
+    <div class="num" id="siteTotal">–</div>
+  </div>
+  <label class="chk"><input type="checkbox" id="auto" checked /> 自动刷新（2s）</label>
+  <span class="muted">流程：drain 停接新请求 → 等在途归零 → 最终采样 → 折叠计数 → 零计数新实例上线；最终采样失败则保留旧实例重试。</span>
+</header>
+
+<main>
+  <section class="card" id="traffic">
+    <h2>业务流量（模拟 LB 转发，draining 实例自动跳过）</h2>
+    <div class="row">
+      <label>批量请求数 <input id="count" type="number" value="10" min="1" max="500" /></label>
+      <label>模式
+        <select id="mode" style="background:#0d1224;color:var(--fg);
+          border:1px solid var(--line);border-radius:8px;padding:7px 9px;">
+          <option value="round_robin">轮询</option>
+          <option value="random">随机</option>
+        </select>
+      </label>
+      <button class="primary" id="send">发送请求</button>
+      <button id="sendSlow">发 30 个并发请求（配合慢响应压在途）</button>
+    </div>
+    <p class="muted" id="trafficResult"></p>
+  </section>
+
+  <section class="card">
+    <h2>事件日志</h2>
+    <div class="log" id="log"></div>
+  </section>
+
+  <section class="card" id="slots" style="grid-column:1/-1"></section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let timer = null;
+
+function toast(msg, ok = true) {
+  const t = $("toast");
+  t.textContent = msg; t.style.display = "block";
+  t.className = "toast " + (ok ? "ok" : "err");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.style.display = "none"), 4000);
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    headers: { "Content-Type": "application/json" }, ...opts,
+  });
+  const text = await r.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!r.ok) {
+    const detail = typeof data.detail === "string" ? data.detail
+      : JSON.stringify(data.detail ?? data);
+    throw new Error(`HTTP ${r.status}: ${detail}`);
+  }
+  return data;
+}
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+
+function fmtTime(ts) {
+  if (!ts) return "–";
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function renderSlots(state) {
+  $("siteTotal").textContent = state.site_total;
+  const box = $("slots");
+  box.innerHTML = "";
+  for (const s of state.slots) {
+    const el = document.createElement("div");
+    el.className = "card";
+    el.style.marginBottom = "12px";
+    const sampleCls = s.last_sample_ok === true ? "status-ok"
+      : s.last_sample_ok === false ? "status-fail" : "";
+    const sampleTxt = s.last_sample_ok === null ? "尚未采样"
+      : s.last_sample_ok ? `成功 @${fmtTime(s.last_sample_at)}`
+      : `失败 @${fmtTime(s.last_sample_at)}：${s.last_sample_error ?? ""}`;
+    el.innerHTML = `
+      <h2>${s.name}
+        <span class="badge ${s.status}">${s.status === "draining" ? "draining（停接新请求）" : "serving（接单中）"}</span>
+      </h2>
+      <div class="kv">
+        <span class="k">实例代号 generation</span><span>${s.expected_generation}</span>
+        <span class="k">已折叠历史计数 carried</span><span>${s.carried}</span>
+        <span class="k">当前代号已采样 last_value</span><span>${s.last_value}</span>
+        <span class="k">采样代号 last_generation</span><span>${s.last_generation ?? "–"}</span>
+        <span class="k">计入全站总数 contribution</span><b>${s.contribution}</b>
+        <span class="k">最近采样</span><span class="${sampleCls}">${sampleTxt}</span>
+      </div>
+      <div class="steps">
+        <b>单步演练：</b>
+      </div>
+      <div class="row">
+        <button data-act="sample">立即采样</button>
+        <button data-act="drain" ${s.status === "draining" ? "disabled" : ""}>drain（停接新请求）</button>
+        <button data-act="resume" ${s.status === "serving" ? "disabled" : ""}>resume（恢复接单）</button>
+        <button data-act="retry" ${s.status === "serving" ? "disabled" : ""}>重试替换流程</button>
+      </div>
+      <div class="steps" style="margin-top:12px"><b>故障注入：</b></div>
+      <div class="row">
+        <label>慢响应秒数 <input type="number" min="0" step="0.5" value="3"
+               id="slow-${s.slot}" style="width:80px" /></label>
+        <button data-act="slow">模拟慢响应</button>
+        <button data-act="fail">模拟采样失败（开）</button>
+        <button data-act="unfail">取消采样失败</button>
+        <button class="danger" data-act="stale">注入迟到采样（应被拒绝）</button>
+      </div>
+      <div class="row">
+        <button class="primary" data-act="replace" style="margin-top:6px">
+          执行整台替换（drain → 等在途 → 最终采样 → 换新）
+        </button>
+      </div>`;
+    el.querySelectorAll("button[data-act]").forEach((btn) =>
+      btn.addEventListener("click", () => act(s.slot, btn.dataset.act))
+    );
+    box.appendChild(el);
+  }
+}
+
+async function act(slot, actName) {
+  const base = `/api/slots/${slot}`;
+  try {
+    let data;
+    switch (actName) {
+      case "sample": data = await post(`${base}/sample`); break;
+      case "drain": data = await post(`${base}/drain`); break;
+      case "resume": data = await post(`${base}/resume`); break;
+      case "retry": data = await post(`${base}/retry`); break;
+      case "replace":
+        toast("替换中（等待在途请求结束，最多 30s）…");
+        data = await post(`${base}/replace`, { wait_timeout: 30 });
+        if (data.done === false)
+          toast(`替换未完成（${data.phase}）：${data.detail ?? ""}\n旧实例保留，可点“重试替换流程”`, false);
+        else toast(`替换完成：折叠旧实例计数 ${data.folded}，新实例代号 ${data.new_generation} 从 0 计数`);
+        break;
+      case "slow":
+        data = await post(`${base}/slow`,
+          { delay: Number($(`slow-${slot}`).value) || 0 }); break;
+      case "fail": data = await post(`${base}/fail-sample`, { enabled: true }); break;
+      case "unfail": data = await post(`${base}/fail-sample`, { enabled: false }); break;
+      case "stale":
+        data = await post(`${base}/debug/stale-sample`);
+        toast(`迟到采样已被拒绝（防护生效）：${data.reason}`);
+        break;
+    }
+    await refresh();
+  } catch (e) {
+    toast(e.message, false);
+    await refresh();
+  }
+}
+
+function renderLog(events) {
+  const box = $("log");
+  box.innerHTML = "";
+  for (const ev of events) {
+    const cls = /fail|error|reject|timeout/.test(ev.event)
+      ? (/timeout/.test(ev.event) ? "warn" : "fail")
+      : /complete|ok/.test(ev.event) ? "ok" : "";
+    const rest = Object.entries(ev)
+      .filter(([k]) => !["at", "event"].includes(k))
+      .map(([k, v]) => `${k}=${v}`).join(" ");
+    const row = document.createElement("div");
+    row.className = "ev " + cls;
+    row.innerHTML = `<span class="t">${fmtTime(ev.at)}</span><span class="e">${ev.event} ${rest}</span>`;
+    box.appendChild(row);
+  }
+}
+
+async function refresh() {
+  try {
+    const state = await api("/api/state");
+    renderSlots(state);
+    renderLog(state.events);
+  } catch (e) {
+    toast("刷新失败：" + e.message, false);
+  }
+}
+
+$("send").addEventListener("click", async () => {
+  try {
+    const data = await post("/api/requests",
+      { count: Number($("count").value) || 1, mode: $("mode").value });
+    $("trafficResult").textContent =
+      `已发送 ${data.sent}，接受 ${data.accepted}，拒接 ${data.rejected}`;
+    await refresh();
+  } catch (e) { toast(e.message, false); }
+});
+$("sendSlow").addEventListener("click", async () => {
+  try {
+    const data = await post("/api/requests", { count: 30, mode: "random" });
+    $("trafficResult").textContent =
+      `并发 30 个：接受 ${data.accepted}，拒接 ${data.rejected}（慢响应完成后才会计数）`;
+    await refresh();
+  } catch (e) { toast(e.message, false); }
+});
+$("auto").addEventListener("change", (e) => {
+  clearInterval(timer);
+  if (e.target.checked) timer = setInterval(refresh, 2000);
+});
+timer = setInterval(refresh, 2000);
+refresh();
+</script>
+</body>
+</html>

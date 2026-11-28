@@ -1,0 +1,48 @@
+services:
+  instance-a:
+    build: .
+    command: uvicorn app.instance:app --host 0.0.0.0 --port 8101
+    environment:
+      INSTANCE_NAME: instance-a
+      INSTANCE_GENERATION: "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8101/health')"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  instance-b:
+    build: .
+    command: uvicorn app.instance:app --host 0.0.0.0 --port 8102
+    environment:
+      INSTANCE_NAME: instance-b
+      INSTANCE_GENERATION: "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8102/health')"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  coordinator:
+    build: .
+    command: uvicorn app.coordinator:app --host 0.0.0.0 --port 8000
+    environment:
+      INSTANCE_BASE_URLS: http://instance-a:8101,http://instance-b:8102
+      SAMPLE_INTERVAL: "2"
+      DRAIN_POLL_INTERVAL: "0.1"
+    ports:
+      - "8000:8000"
+    depends_on:
+      instance-a:
+        condition: service_healthy
+      instance-b:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - coordinator
